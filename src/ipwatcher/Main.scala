@@ -57,11 +57,12 @@ import fs2.concurrent.Signal
 import sttp.capabilities.fs2.Fs2Streams
 import cats.data.Ior
 import cats.data.ValidatedNel
+import java.nio.file.{Files, Path}
 
 object Main extends CommandIOApp(
       name = "ipwatcher",
       header = "watches public ip address changes.",
-      version = "0.1.0"
+      version = "0.3.0"
     ):
 
   sealed trait DyndnsService:
@@ -70,8 +71,25 @@ object Main extends CommandIOApp(
     def info: String
     def update[F[_]: Async: Logger](config: Config, backend: WebSocketStreamBackend[F, Fs2Streams[F]], ip6: (String, Boolean), ip4: Option[(String, Boolean)]): F[Unit]
 
+    // Retries failed requests (application and connection errors) every config.retryUpdate, at most config.retryUpdateLimit times.
+    protected def withRetry[F[_]: Async: Logger](config: Config, ip6: (String, Boolean), ip4: Option[(String, Boolean)])(doSend: F[Unit]): F[Unit] =
+      Stream.retry(
+        doSend.onError:
+          case ApplicationException(msg) =>
+            Logger[F].error(s"update failed for $info with ip6: $ip6, ip4: ${ip4.getOrElse("n/a")} due to: $msg")
+          case e: SttpClientException =>
+            Logger[F].error(s"update failed for $info with ip6: $ip6, ip4: ${ip4.getOrElse("n/a")} due to: ${e.getMessage()} caused by ${Option(e.cause).map(e => e.getMessage()).getOrElse("n/a")}")
+        .onCancel:
+          Logger[F].error(s"update cancled for $info with ip6: $ip6, ip4: ${ip4.getOrElse("n/a")}")
+        ,
+        config.retryUpdate,
+        identity,
+        config.retryUpdateLimit,
+        e => e.isInstanceOf[ApplicationException] || e.isInstanceOf[SttpClientException]
+      ).compile.drain
+
   final case class CloudflareDyndnsService(
-      token: String,
+      token: Either[String, Path], // the token itself or a file containing it
       zone: String,
       record: String,
       setIp6: Boolean
@@ -79,34 +97,43 @@ object Main extends CommandIOApp(
     def ip6Only: Boolean = setIp6
     def info: String = s"cloudflare: zone: $zone, record: $record, ${if setIp6 then "ip6" else "ip4"}"
     def group: Option[String] = None
+
+    // Read on every update, so a replaced token file takes effect without a restart.
+    private def readToken[F[_]: Async]: F[String] = token match
+      case Left(token) => Async[F].pure(token)
+      case Right(file) =>
+        Async[F].blocking(Files.readString(file).strip()).adaptError:
+          case e: java.io.IOException => ApplicationException(s"Cannot read token file $file: $e")
+
     def update[F[_]: Async: Logger](config: Config, backend: WebSocketStreamBackend[F, Fs2Streams[F]], ip6: (String, Boolean), ip4: Option[(String, Boolean)]): F[Unit] =
       (if setIp6 then Some(ip6) else ip4).map: (ip, changed) =>
         if changed then
-          basicRequest.auth.bearer(token).patch(uri"https://api.cloudflare.com/client/v4/zones/$zone/dns_records/$record").body(
-            Json.obj(
-              "content" -> Json.fromString(ip)
-            ).toString
-          ).send(backend).flatMap: response =>
-            response.body match
-              case Right(message) =>
-                parse(message) match
-                  case Right(json) =>
-                    json.hcursor.downField("success").as[Boolean] match
-                      case Right(true) => Logger[F].info(s"update succeeded for $info with ip: $ip")
-                      case Right(false) =>
-                        json.hcursor.downField("errors").as[List[String]] match
-                          case Right(errors) => Async[F].raiseError(ApplicationException(s"Request failed for $info with errors: ${errors.mkString(", ")}"))
-                          case Left(_)       => Async[F].raiseError(ApplicationException(s"Request failed for $info with illegal response."))
-                      case Left(value) => Async[F].raiseError(ApplicationException(s"Request failed for $info with illegal response."))
-                  case Left(_) => Async[F].raiseError(ApplicationException(s"Request failed for $info with illegal response."))
-              case Left(_) => Async[F].raiseError(ApplicationException(s"Request failed for $info with illegal response."))
+          withRetry(config, ip6, ip4):
+            readToken[F].flatMap: token =>
+              basicRequest.auth.bearer(token).patch(uri"https://api.cloudflare.com/client/v4/zones/$zone/dns_records/$record").body(
+                Json.obj(
+                  "content" -> Json.fromString(ip)
+                ).toString
+              ).send(backend).flatMap: response =>
+                val body = response.body.merge
+                val json = parse(body).toOption
+                if response.code.isSuccess && json.flatMap(_.hcursor.downField("success").as[Boolean].toOption).contains(true) then
+                  Logger[F].info(s"update succeeded for $info with ip: $ip")
+                else
+                  Async[F].raiseError(ApplicationException(s"Request failed for $info with status ${response.code}: ${CloudflareDyndnsService.errors(json).getOrElse(body)}"))
         else
-          Logger[F].info(s"update for ip6 has already been send for $info with ip6: $ip6")
+          Logger[F].info(s"update has already been sent for $info with ip: $ip")
       .getOrElse(Async[F].unit)
     end update
   end CloudflareDyndnsService
   object CloudflareDyndnsService:
-    val authorizationToken = Opts.option[String]("token", help = "authorization token")
+    // Cloudflare's error responses: {"success": false, "errors": [{"code": ..., "message": ...}], ...}
+    def errors(json: Option[Json]): Option[String] =
+      json.flatMap(_.hcursor.downField("errors").as[List[Json]].toOption).filter(_.nonEmpty).map: errors =>
+        errors.map(e => e.hcursor.downField("message").as[String].getOrElse(e.noSpaces)).mkString(", ")
+    val authorizationToken: Opts[Either[String, Path]] =
+      Opts.option[String]("token", help = "authorization token (visible in the process list, prefer --tokenFile).").map(Left(_))
+        .orElse(Opts.option[Path]("tokenFile", help = "file containing the authorization token, read on every update.").map(Right(_)))
     val zoneId = Opts.option[String]("zone", help = "zone id")
     val dnsRecordId = Opts.option[String]("record", help = "dns record id")
     val ip6 = Opts.flag("ip6", help = "use ip6 address, uses ip4 address otherwise").orFalse
@@ -153,20 +180,7 @@ object Main extends CommandIOApp(
           ip4 match
             case None      => doIp6Only(uriIp6only)
             case Some(ip4) => doBoth(uriBoth, ip4._1)
-      Stream.retry(
-        doSend.onError:
-          case ApplicationException(msg) =>
-            Logger[F].error(s"update failed for $info with ip6: $ip6, ip4: ${ip4.getOrElse("n/a")} due to: $msg")
-          case e: SttpClientException =>
-            Logger[F].error(s"update failed for $info with ip6: $ip6, ip4: ${ip4.getOrElse("n/a")} due to: ${e.getMessage()} caused by ${Option(e.cause).map(e => e.getMessage()).getOrElse("n/a")}")
-        .onCancel:
-          Logger[F].error(s"update cancled for $info with ip6: $ip6, ip4: ${ip4.getOrElse("n/a")}")
-        ,
-        config.retryUpdate,
-        identity,
-        config.retryUpdateLimit,
-        e => e.isInstanceOf[ApplicationException] || e.isInstanceOf[SttpClientException]
-      ).compile.drain
+      withRetry(config, ip6, ip4)(doSend)
     end update
   end UriDyndnsService
   object UriDyndnsService:
@@ -209,7 +223,7 @@ object Main extends CommandIOApp(
         case Failure(exception) => Validated.invalidNel(s"Invalid regular expression: $exception")
   .withDefault(NonEmptyList.one(".*".r))
   val upnpSearchFor = Opts.option[FiniteDuration]("upnpSearchFor", help = "search duration for upnp devices after startup, default 5 s.").withDefault(5.seconds)
-  val debounce = Opts.option[FiniteDuration]("debounce", help = "debounce updates, default 2 min.").withDefault(10.minutes)
+  val debounce = Opts.option[FiniteDuration]("debounce", help = "debounce updates, default 10 min.").withDefault(10.minutes)
   val delay = Opts.option[FiniteDuration]("delay", help = "delay updates, default 5 s.").withDefault(5.seconds)
   val retryUpnp = Opts.option[FiniteDuration]("retryUpnp", help = "retry failed upnp request after, default 10 s.").withDefault(10.seconds)
   val retryUpnpLimit = Opts.option[Int]("retryUpnpLimit", help = "number of retries after failed upnp request, default 100.").withDefault(100)
